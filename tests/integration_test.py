@@ -3315,6 +3315,67 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
 
+    def test_release_hold_to_restored_profile(self):
+        """a released hold goes back to the profile restored from the config"""
+
+        self.create_platform_profile()
+
+        self.start_daemon()
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        self.start_daemon()
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        cookie = self.call_dbus_method(
+            "HoldProfile", GLib.Variant("(sss)", ("performance", "", ""))
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfile") == "power-saver"
+        )
+
+    def test_release_hold_to_reselected_profile(self):
+        """selecting the profile that is already active is remembered"""
+
+        self.create_platform_profile()
+        self.start_daemon()
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        cookie = self.call_dbus_method(
+            "HoldProfile", GLib.Variant("(sss)", ("performance", "", ""))
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        # the user picks the profile that the hold already activated
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfileHolds") == []
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+
+    def test_release_hold_to_externally_changed_profile(self):
+        """a profile changed outside the daemon is remembered"""
+
+        self.create_class_platform_profile()
+        self.start_daemon()
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+
+        # for example a firmware hotkey
+        self.write_sysfs_file(
+            "sys/class/platform-profile/platform-profile-0/profile", "low-power\n"
+        )
+        self.assert_dbus_property_eventually_is("ActiveProfile", "power-saver")
+
+        cookie = self.call_dbus_method(
+            "HoldProfile", GLib.Variant("(sss)", ("performance", "", ""))
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfile") == "power-saver"
+        )
+
     def test_save_deferred_load(self):
         """save profile across runs, but kernel driver loaded after start"""
 

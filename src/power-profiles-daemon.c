@@ -515,6 +515,7 @@ apply_configuration (PpdApp *data)
 
   g_debug ("Applying profile '%s' from configuration file", profile_str);
   data->active_profile = profile;
+  data->selected_profile = profile;
   return TRUE;
 }
 
@@ -958,8 +959,10 @@ set_active_profile (PpdApp      *data,
     return FALSE;
   }
 
-  if (target_profile == data->active_profile)
+  if (target_profile == data->active_profile) {
+    data->selected_profile = target_profile;
     return TRUE;
+  }
 
   g_debug ("Transitioning active profile from '%s' to '%s' by user request",
            ppd_profile_to_str (data->active_profile), profile);
@@ -1036,7 +1039,8 @@ driver_profile_changed_cb (PpdDriver *driver,
   if (new_profile == data->active_profile)
     return;
 
-  activate_target_profile (data, new_profile, PPD_PROFILE_ACTIVATION_REASON_INTERNAL, NULL);
+  if (activate_target_profile (data, new_profile, PPD_PROFILE_ACTIVATION_REASON_INTERNAL, NULL))
+    data->selected_profile = new_profile;
   send_dbus_event (data, PROP_ACTIVE_PROFILE);
 }
 
