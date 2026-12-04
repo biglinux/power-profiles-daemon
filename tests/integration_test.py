@@ -2463,14 +2463,16 @@ class Tests(dbusmock.DBusTestCase):
 
     def test_amdgpu_panel_power_levels(self):
         """Verify AMDGPU Panel power levels from the settings file"""
-        upowerd, set_battery_level, assert_level = (
-            self.start_amdgpu_panel_power_on_battery(
-                "[amdgpu_panel_power]\n"
-                "PowerSaverLevel=4\n"
-                "BalancedLevel=2\n"
-                "PerformanceLevel=9\n",
-                80,
-            )
+        (
+            upowerd,
+            set_battery_level,
+            assert_level,
+        ) = self.start_amdgpu_panel_power_on_battery(
+            "[amdgpu_panel_power]\n"
+            "PowerSaverLevel=4\n"
+            "BalancedLevel=2\n"
+            "PerformanceLevel=9\n",
+            80,
         )
 
         self.assertFalse(self.have_text_in_log("Ignoring unknown settings group"))
