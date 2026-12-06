@@ -89,6 +89,17 @@ If disabled, it can be re-renabled using:
   powerprofilesctl configure-battery-aware --enable
   ```
 
+A system that has never saved this choice starts with it enabled. A
+distribution or administrator can change that default with `BatteryAware` in
+the settings file (see [Multiple driver and multiple action
+operations](#multiple-driver-and-multiple-action-operations)); a choice saved
+with `configure-battery-aware` always wins over it:
+
+```ini
+[Daemon]
+BatteryAware=false
+```
+
 ## Conflicts
 
 If `power-profiles-daemon` refuses to start, it's likely that you have [a conflicting

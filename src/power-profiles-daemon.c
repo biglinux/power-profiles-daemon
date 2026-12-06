@@ -469,9 +469,25 @@ save_configuration (PpdApp *data)
   g_key_file_set_string (data->config, "State", "Profile",
                          ppd_profile_to_str (data->active_profile));
 
-  g_key_file_set_boolean (data->config, "State", "battery_aware", data->battery_support);
-
   write_configuration (data);
+}
+
+/* The battery-aware setting a system without a saved choice starts with */
+static gboolean
+get_battery_aware_default (GKeyFile *settings)
+{
+  g_autoptr(GError) error = NULL;
+  gboolean value;
+
+  value = g_key_file_get_boolean (settings, "Daemon", "BatteryAware", &error);
+  if (error != NULL) {
+    if (!g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_GROUP_NOT_FOUND) &&
+        !g_error_matches (error, G_KEY_FILE_ERROR, G_KEY_FILE_ERROR_KEY_NOT_FOUND))
+      g_warning ("Ignoring BatteryAware: %s", error->message);
+    return TRUE;
+  }
+
+  return value;
 }
 
 static gboolean
@@ -483,11 +499,13 @@ apply_configuration (PpdApp *data)
   g_autoptr(GError) error = NULL;
   PpdProfile profile;
 
+  /* The key holds the user's choice only, so a later change of the
+   * default still applies where the user never chose */
   data->battery_support = g_key_file_get_boolean (data->config, "State", "battery_aware", &error);
   if (error != NULL) {
-    g_debug("battery_aware key not found: %s, defaulting to TRUE", error->message);
-    data->battery_support = TRUE;
-    g_key_file_set_boolean (data->config, "State", "battery_aware", TRUE);
+    data->battery_support = get_battery_aware_default (data->settings);
+    g_debug ("battery_aware key not found: %s, defaulting to %s", error->message,
+             data->battery_support ? "TRUE" : "FALSE");
     g_clear_error (&error);
   }
 
@@ -596,7 +614,7 @@ static void
 check_settings_file (GKeyFile   *file,
                      const char *path)
 {
-  const char *const daemon_keys[] = { "BlockDrivers", "BlockActions", NULL };
+  const char *const daemon_keys[] = { "BlockDrivers", "BlockActions", "BatteryAware", NULL };
   g_auto(GStrv) groups = g_key_file_get_groups (file, NULL);
 
   for (guint i = 0; groups[i] != NULL; i++) {

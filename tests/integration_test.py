@@ -3788,6 +3788,52 @@ class Tests(dbusmock.DBusTestCase):
             cmd.stdout.decode("utf-8"),
         )
 
+    def test_settings_battery_aware_default(self):
+        """BatteryAware in the settings file sets the default, a saved choice wins"""
+
+        def battery_aware():
+            cmd = subprocess.run(
+                self.powerprofilesctl_command() + ["query-battery-aware"],
+                capture_output=True,
+                check=True,
+            )
+            out = cmd.stdout.decode("utf-8")
+            self.assertRegex(
+                out, r"Dynamic changes from charger and battery events: (True|False)"
+            )
+            return "events: True" in out
+
+        self.write_settings("[Daemon]\nBatteryAware=false\n")
+        self.start_daemon()
+        self.assertFalse(battery_aware())
+        # saving the profile does not turn the default into a choice
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        self.write_settings("[Daemon]\nBatteryAware=true\n")
+        self.start_daemon()
+        self.assertTrue(battery_aware())
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        self.stop_daemon(delete_profile=True)
+
+        self.write_settings("[Daemon]\nBatteryAware=maybe\n")
+        self.start_daemon()
+        self.assertTrue(battery_aware())
+        self.stop_daemon(delete_profile=True)
+
+        self.write_settings("[Daemon]\n")
+        self.start_daemon()
+        subprocess.run(
+            self.powerprofilesctl_command() + ["configure-battery-aware", "--disable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.write_settings("[Daemon]\nBatteryAware=true\n")
+        self.start_daemon()
+        self.assertFalse(battery_aware())
+
     def test_action_choice_saved_at_once(self):
         """Check that configure-action survives a restart"""
         self.create_amd_apu()
