@@ -178,7 +178,10 @@ support HWP, or the administrator has disabled it, or is not used at all (`acpi-
 a cpufreq governor picks the frequency.
 Where every CPU frequency policy offers the `schedutil` and `performance` governors, the
 "performance" profile selects `performance` and the other profiles select `schedutil`,
-along with `EPB` where it is available. Without either, the placeholder driver is used.
+along with `EPB` where it is available. In passive mode with HWP, the "power-saver"
+profile also caps the CPU at 60 % of its top frequency through
+`/sys/devices/system/cpu/intel_pstate/max_perf_pct`, and the other profiles lift the
+cap. Without either, the placeholder driver is used.
 
 Finally, if the Intel P-State scaling driver is used in `active` mode, the P-State
 scaling governor will be changed to `powersave` as it is the only P-State scaling

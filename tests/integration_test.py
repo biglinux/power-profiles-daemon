@@ -996,6 +996,8 @@ class Tests(dbusmock.DBusTestCase):
         self.write_file_contents(os.path.join(pstate_dir, "no_turbo"), "0\n")
         self.write_file_contents(os.path.join(pstate_dir, "turbo_pct"), "1\n")
         self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
 
         self.start_daemon()
 
@@ -1011,6 +1013,33 @@ class Tests(dbusmock.DBusTestCase):
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
         for path in governors:
             self.assert_file_eventually_contains(path, "schedutil")
+        # without HWP the frequency is not capped
+        with open(max_perf_pct, "rb") as f:
+            self.assertEqual(f.read(), b"100\n")
+
+    def test_intel_pstate_passive_hwp_saver_cap(self):
+        """Intel P-State in passive mode with HWP caps the power-saver profile"""
+
+        self.create_cpufreq_governors("performance schedutil")
+        policy = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/policy0/"
+        )
+        self.write_file_contents(os.path.join(policy, "base_frequency"), "1300000\n")
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
+
+        self.start_daemon()
+
+        expected = {"power-saver": "60", "balanced": "100", "performance": "100"}
+        for profile, limit in expected.items():
+            self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
+            self.assertEqual(self.get_dbus_property("ActiveProfile"), profile)
+            self.assert_file_eventually_contains(max_perf_pct, limit)
 
     def test_intel_epb_with_acpi_cpufreq(self):
         """Intel with acpi-cpufreq and EPB switches the governor and EPB"""
