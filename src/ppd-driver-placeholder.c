@@ -28,9 +28,11 @@ ppd_driver_placeholder_constructor (GType                  type,
   object = G_OBJECT_CLASS (ppd_driver_placeholder_parent_class)->constructor (type,
                                                                               n_construct_params,
                                                                               construct_params);
+  /* Every system offers the same three profiles, so desktops and the
+   * profiles they saved work the same in a virtual machine. */
   g_object_set (object,
                 "driver-name", "placeholder",
-                "profiles", PPD_PROFILE_POWER_SAVER | PPD_PROFILE_BALANCED,
+                "profiles", PPD_PROFILE_ALL,
                 NULL);
 
   return object;

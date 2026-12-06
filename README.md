@@ -278,6 +278,10 @@ it on. The scaling governor is not changed. The boost switch has no setting
 that depends on the power source, so it follows the selected profile on
 battery and on AC alike.
 
+Where no CPU or platform driver applies, as in most virtual machines, the
+placeholder driver offers all three profiles without changing any setting, so
+the same profiles are always available.
+
 ## Multiple driver and multiple action operations
 
 Power-profiles daemon will load all supported drivers and actions by default.

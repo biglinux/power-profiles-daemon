@@ -579,35 +579,38 @@ class Tests(dbusmock.DBusTestCase):
         self.stop_daemon()
 
     def test_no_performance_driver(self):
-        """no performance driver"""
+        """The placeholder alone offers all three profiles"""
 
         self.start_daemon()
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
         self.assertEqual(self.get_dbus_property("PerformanceDegraded"), "")
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
-        self.assertEqual(profiles[1]["Driver"], "placeholder")
-        self.assertEqual(profiles[1]["PlatformDriver"], "placeholder")
-        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
-        self.assertEqual(profiles[1]["Profile"], "balanced")
-        self.assertEqual(profiles[0]["Profile"], "power-saver")
+        self.assertEqual(
+            [profile["Profile"] for profile in profiles],
+            ["power-saver", "balanced", "performance"],
+        )
+        for profile in profiles:
+            self.assertEqual(profile["Driver"], "placeholder")
+            self.assertEqual(profile["PlatformDriver"], "placeholder")
+            self.assertNotIn("CpuDriver", profile)
 
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
 
-        with self.assertRaises(gi.repository.GLib.GError):
-            self.set_dbus_property(
-                "ActiveProfile", GLib.Variant.new_string("performance")
-            )
-        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
 
-        with self.assertRaises(gi.repository.GLib.GError):
-            cookie = self.call_dbus_method(
-                "HoldProfile",
-                GLib.Variant("(sss)", ("performance", "testReason", "testApplication")),
-            )
-            assert cookie
+        cookie = self.call_dbus_method(
+            "HoldProfile",
+            GLib.Variant("(sss)", ("performance", "testReason", "testApplication")),
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfile") == "power-saver"
+        )
 
         self.stop_daemon()
 
@@ -965,7 +968,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["Driver"], "placeholder")
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
@@ -1138,7 +1141,7 @@ class Tests(dbusmock.DBusTestCase):
         )
         # Verify that only placeholder is loaded
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
 
     def test_settings_action_blocklist(self):
@@ -1465,7 +1468,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon(["--block-driver", "amd_pstate"])
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
 
     # pylint: disable=too-many-statements
@@ -1900,7 +1903,8 @@ class Tests(dbusmock.DBusTestCase):
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
         self.assertEqual(profiles[0]["Driver"], "multiple")
         self.assertEqual(profiles[2]["Profile"], "performance")
-        self.assertEqual(profiles[2]["Driver"], "cpufreq")
+        self.assertEqual(profiles[2]["CpuDriver"], "cpufreq")
+        self.assertEqual(profiles[2]["Driver"], "multiple")
 
         self.assert_file_eventually_contains(boost, "1")
 
@@ -1941,7 +1945,7 @@ class Tests(dbusmock.DBusTestCase):
                 self.start_daemon()
 
                 profiles = self.get_dbus_property("Profiles")
-                self.assertEqual(len(profiles), 2)
+                self.assertEqual(len(profiles), 3)
                 self.assertEqual(profiles[0]["Driver"], "placeholder")
 
                 self.set_dbus_property(
@@ -1976,7 +1980,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["Driver"], "placeholder")
         with open(boost, "rb") as f:
             self.assertEqual(f.read(), b"1\n")
@@ -2077,13 +2081,12 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[2]["Driver"], "placeholder")
 
-        # Error when setting performance mode
-        with self.assertRaises(gi.repository.GLib.GError):
-            self.set_dbus_property(
-                "ActiveProfile", GLib.Variant.new_string("performance")
-            )
-        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+        # The placeholder takes the profile; the read-only preference is untouched
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
 
         energy_prefs = os.path.join(dir1, "energy_performance_preference")
         self.assert_file_eventually_contains(energy_prefs, "balance_performance\n")
@@ -2183,7 +2186,7 @@ class Tests(dbusmock.DBusTestCase):
         del os.environ["POWER_PROFILE_DAEMON_FAKE_DRIVER"]
         self.start_daemon()
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
 
     def test_amd_pstate_upower(self):
         """Switching between balance_power and balance_performance based on battery"""
@@ -2681,7 +2684,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
 
         acpi_dir = os.path.join(self.testbed.get_root_dir(), "sys/firmware/acpi/")
         self.write_file_contents(
