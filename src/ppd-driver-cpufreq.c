@@ -9,17 +9,20 @@
 
 /*
  * Generic cpufreq CPU driver, for cpufreq scaling drivers that have no
- * energy performance preference interface. It only uses the global boost
- * switch, see "Frequency Boost Support" in
+ * energy performance preference interface, see
  * https://docs.kernel.org/admin-guide/pm/cpufreq.html
  *
- * It is only used when every cpufreq policy runs a scaling driver listed in
+ * When every cpufreq policy runs a scaling driver listed in
  * boost_scaling_drivers, where turning boost off is known to cap the CPU at
- * its sustainable frequency. Any other system keeps its current driver.
+ * its sustainable frequency, it uses the global boost switch ("Frequency
+ * Boost Support"). Otherwise, when every policy offers the schedutil and
+ * performance governors (intel_cpufreq, acpi-cpufreq, amd-pstate in passive
+ * or guided mode), it selects the performance governor for the performance
+ * profile and schedutil for the others.
  *
- * There is no power_changed handler: the boost switch has no setting that
- * depends on the power source, so the selected profile alone decides it,
- * on battery and on AC alike.
+ * There is no power_changed handler: neither setting depends on the power
+ * source, so the selected profile alone decides it, on battery and on AC
+ * alike.
  */
 
 #define G_LOG_DOMAIN "CpuDriver"
@@ -46,6 +49,7 @@ struct _PpdDriverCpufreq
 
   PpdProfile activated_profile;
   char *boost_path;
+  GPtrArray *governor_paths; /* scaling_governor of every policy, governor mode only */
 };
 
 G_DEFINE_TYPE (PpdDriverCpufreq, ppd_driver_cpufreq, PPD_TYPE_DRIVER_CPU)
@@ -118,8 +122,10 @@ ppd_driver_cpufreq_probe (PpdDriver *driver)
   PpdDriverCpufreq *cpufreq = PPD_DRIVER_CPUFREQ (driver);
   int fd;
 
-  if (!scaling_drivers_use_boost ())
-    return PPD_PROBE_RESULT_FAIL;
+  if (!scaling_drivers_use_boost ()) {
+    cpufreq->governor_paths = ppd_driver_cpu_find_governors ();
+    return cpufreq->governor_paths ? PPD_PROBE_RESULT_SUCCESS : PPD_PROBE_RESULT_FAIL;
+  }
 
   cpufreq->boost_path = ppd_utils_get_sysfs_path (CPUFREQ_BOOST_PATH);
   fd = g_open (cpufreq->boost_path, O_WRONLY);
@@ -149,6 +155,19 @@ profile_to_boost (PpdProfile profile)
 }
 
 static gboolean
+apply_profile (PpdDriverCpufreq  *cpufreq,
+               PpdProfile         profile,
+               GError           **error)
+{
+  if (cpufreq->governor_paths)
+    return ppd_utils_write_files (cpufreq->governor_paths,
+                                  ppd_driver_cpu_profile_to_governor (profile),
+                                  error);
+
+  return ppd_utils_write (cpufreq->boost_path, profile_to_boost (profile), error);
+}
+
+static gboolean
 ppd_driver_cpufreq_activate_profile (PpdDriver                   *driver,
                                      PpdProfile                   profile,
                                      PpdProfileActivationReason   reason,
@@ -156,18 +175,17 @@ ppd_driver_cpufreq_activate_profile (PpdDriver                   *driver,
 {
   PpdDriverCpufreq *cpufreq = PPD_DRIVER_CPUFREQ (driver);
 
-  g_return_val_if_fail (cpufreq->boost_path != NULL, FALSE);
+  g_return_val_if_fail (cpufreq->boost_path != NULL ||
+                        cpufreq->governor_paths != NULL, FALSE);
 
   if (profile == PPD_PROFILE_UNSET)
     return TRUE;
 
-  if (!ppd_utils_write (cpufreq->boost_path, profile_to_boost (profile), error)) {
+  if (!apply_profile (cpufreq, profile, error)) {
     if (cpufreq->activated_profile != PPD_PROFILE_UNSET) {
       g_autoptr(GError) error_local = NULL;
 
-      if (!ppd_utils_write (cpufreq->boost_path,
-                            profile_to_boost (cpufreq->activated_profile),
-                            &error_local))
+      if (!apply_profile (cpufreq, cpufreq->activated_profile, &error_local))
         g_warning ("failed to restore previous profile: %s", error_local->message);
     }
     return FALSE;
@@ -183,6 +201,7 @@ ppd_driver_cpufreq_finalize (GObject *object)
   PpdDriverCpufreq *cpufreq = PPD_DRIVER_CPUFREQ (object);
 
   g_clear_pointer (&cpufreq->boost_path, g_free);
+  g_clear_pointer (&cpufreq->governor_paths, g_ptr_array_unref);
   G_OBJECT_CLASS (ppd_driver_cpufreq_parent_class)->finalize (object);
 }
 

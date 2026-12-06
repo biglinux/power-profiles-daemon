@@ -983,6 +983,59 @@ class Tests(dbusmock.DBusTestCase):
         energy_prefs = os.path.join(dir1, "energy_performance_preference")
         self.assert_file_eventually_contains(energy_prefs, "performance\n")
 
+    def test_intel_pstate_passive_governors(self):
+        """Intel P-State in passive mode switches the governor per profile"""
+
+        governors = self.create_cpufreq_governors(
+            "performance schedutil", "performance schedutil"
+        )
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "no_turbo"), "0\n")
+        self.write_file_contents(os.path.join(pstate_dir, "turbo_pct"), "1\n")
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["CpuDriver"], "intel_pstate")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        for path in governors:
+            self.assert_file_eventually_contains(path, "performance")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        for path in governors:
+            self.assert_file_eventually_contains(path, "schedutil")
+
+    def test_intel_epb_with_acpi_cpufreq(self):
+        """Intel with acpi-cpufreq and EPB switches the governor and EPB"""
+
+        governors = self.create_cpufreq_governors("performance schedutil")
+        epb_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpu0/power/"
+        )
+        os.makedirs(epb_dir)
+        epb = os.path.join(epb_dir, "energy_perf_bias")
+        self.write_file_contents(epb, "6")
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[2]["CpuDriver"], "intel_pstate")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assert_file_eventually_contains(governors[0], "performance")
+        self.assert_file_eventually_contains(epb, "0")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+        self.assert_file_eventually_contains(governors[0], "schedutil")
+        self.assert_file_eventually_contains(epb, "6")
+
     def test_intel_pstate_passive_with_epb(self):
         """Intel P-State in passive mode (no HWP) with energy_perf_bias"""
 
@@ -1868,6 +1921,23 @@ class Tests(dbusmock.DBusTestCase):
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
         self.assert_file_eventually_contains(boost, "0")
 
+    def create_cpufreq_governors(self, *available_governors):
+        """One policy per entry, offering those governors and running schedutil"""
+        cpufreq_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
+        )
+        governors = []
+        for index, available in enumerate(available_governors):
+            policy = os.path.join(cpufreq_dir, f"policy{index}")
+            os.makedirs(policy, exist_ok=True)
+            self.write_file_contents(
+                os.path.join(policy, "scaling_available_governors"), available + "\n"
+            )
+            governor = os.path.join(policy, "scaling_governor")
+            self.write_file_contents(governor, "schedutil\n")
+            governors.append(governor)
+        return governors
+
     def create_cpufreq_boost(self, *scaling_drivers):
         cpufreq_dir = os.path.join(
             self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
@@ -1921,6 +1991,60 @@ class Tests(dbusmock.DBusTestCase):
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
         self.assert_file_eventually_contains(boost, "1")
+
+    def test_cpufreq_governors(self):
+        """Generic cpufreq driver switches the governor where boost is not used"""
+
+        governors = self.create_cpufreq_governors(
+            "conservative ondemand userspace powersave performance schedutil",
+            "performance schedutil",
+        )
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["CpuDriver"], "cpufreq")
+
+        expected = {
+            "performance": "performance",
+            "power-saver": "schedutil",
+            "balanced": "schedutil",
+        }
+        for profile, governor in expected.items():
+            self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
+            self.assertEqual(self.get_dbus_property("ActiveProfile"), profile)
+            for path in governors:
+                self.assert_file_eventually_contains(path, governor)
+
+    def test_cpufreq_governors_need_every_policy(self):
+        """A policy without both governors leaves the system to the placeholder"""
+
+        cases = {
+            "no schedutil": ("performance schedutil", "performance powersave"),
+            "no performance": ("schedutil",),
+        }
+        cpufreq_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
+        )
+        for case, available_governors in cases.items():
+            with self.subTest(case=case):
+                shutil.rmtree(cpufreq_dir, ignore_errors=True)
+                governors = self.create_cpufreq_governors(*available_governors)
+
+                self.start_daemon()
+
+                profiles = self.get_dbus_property("Profiles")
+                self.assertEqual(profiles[2]["Driver"], "placeholder")
+                self.set_dbus_property(
+                    "ActiveProfile", GLib.Variant.new_string("performance")
+                )
+                for path in governors:
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), b"schedutil\n")
+
+                self.stop_daemon(delete_profile=True)
 
     def test_cpufreq_ignores_other_scaling_drivers(self):
         """Generic cpufreq driver leaves other scaling drivers to the placeholder"""

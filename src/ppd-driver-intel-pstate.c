@@ -32,6 +32,7 @@ struct _PpdDriverIntelPstate
   PpdProfile activated_profile;
   GPtrArray *epp_devices; /* Array of paths */
   GPtrArray *epb_devices; /* Array of paths */
+  GPtrArray *governor_paths; /* Array of paths, without EPP only */
   GFileMonitor *no_turbo_mon;
   char *no_turbo_path;
   gboolean on_battery;
@@ -250,6 +251,15 @@ probe_epp (PpdDriverIntelPstate *pstate)
   return PPD_PROBE_RESULT_FAIL;
 }
 
+static gboolean
+pstate_status_exists (void)
+{
+  g_autofree char *pstate_status_path = NULL;
+
+  pstate_status_path = ppd_utils_get_sysfs_path (PSTATE_STATUS_PATH);
+  return g_file_test (pstate_status_path, G_FILE_TEST_EXISTS);
+}
+
 static PpdProbeResult
 ppd_driver_intel_pstate_probe (PpdDriver  *driver)
 {
@@ -260,7 +270,17 @@ ppd_driver_intel_pstate_probe (PpdDriver  *driver)
 
   epp_ret = probe_epp (pstate);
   epb_ret = probe_epb (pstate);
-  ret = (epp_ret == PPD_PROBE_RESULT_SUCCESS) ? epp_ret : epb_ret;
+  /* Without the energy performance preference (passive mode, or
+   * acpi-cpufreq with EPB), a cpufreq governor picks the frequency, and the
+   * profile selects it; active mode offers no schedutil to select. Other
+   * systems are left to the generic cpufreq driver. */
+  if (epp_ret != PPD_PROBE_RESULT_SUCCESS &&
+      (epb_ret == PPD_PROBE_RESULT_SUCCESS || pstate_status_exists ()))
+    pstate->governor_paths = ppd_driver_cpu_find_governors ();
+  if (epp_ret == PPD_PROBE_RESULT_SUCCESS ||
+      epb_ret == PPD_PROBE_RESULT_SUCCESS ||
+      pstate->governor_paths)
+    ret = PPD_PROBE_RESULT_SUCCESS;
 
   if (ret != PPD_PROBE_RESULT_SUCCESS)
     goto out;
@@ -284,7 +304,9 @@ out:
     g_debug ("\tEnergy Performance Preference: %s",
              epp_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
     g_debug ("\tEnergy Performance Bias: %s",
-             epp_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
+             epb_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
+    g_debug ("\tScaling governors: %s",
+             pstate->governor_paths ? "yes" : "no");
     g_debug ("\tHas Turbo: %s", has_turbo ? "yes" : "no");
   }
   return ret;
@@ -334,10 +356,16 @@ apply_pref_to_devices (PpdDriver   *driver,
   if (profile == PPD_PROFILE_UNSET)
     return TRUE;
 
-  g_return_val_if_fail (pstate->epp_devices != NULL ||
-                        pstate->epb_devices != NULL, FALSE);
   g_return_val_if_fail ((pstate->epp_devices && pstate->epp_devices->len != 0) ||
-                        (pstate->epb_devices && pstate->epb_devices->len != 0), FALSE);
+                        (pstate->epb_devices && pstate->epb_devices->len != 0) ||
+                        pstate->governor_paths != NULL, FALSE);
+
+  if (pstate->governor_paths) {
+    const char *governor = ppd_driver_cpu_profile_to_governor (profile);
+
+    if (!ppd_utils_write_files (pstate->governor_paths, governor, error))
+      return FALSE;
+  }
 
   if (pstate->epp_devices) {
     const char *epp_pref = profile_to_epp_pref (profile, pstate->on_battery);
@@ -400,6 +428,7 @@ ppd_driver_intel_pstate_finalize (GObject *object)
 
   g_clear_pointer (&driver->epp_devices, g_ptr_array_unref);
   g_clear_pointer (&driver->epb_devices, g_ptr_array_unref);
+  g_clear_pointer (&driver->governor_paths, g_ptr_array_unref);
   g_clear_pointer (&driver->no_turbo_path, g_free);
   g_clear_object (&driver->no_turbo_mon);
   G_OBJECT_CLASS (ppd_driver_intel_pstate_parent_class)->finalize (object);
