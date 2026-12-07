@@ -397,19 +397,10 @@ profile_to_epb_pref (PpdProfile profile, gboolean battery)
 }
 
 static gboolean
-apply_pref_to_devices (PpdDriver   *driver,
-                       PpdProfile   profile,
-                       GError     **error)
+write_profile (PpdDriverIntelPstate  *pstate,
+               PpdProfile             profile,
+               GError               **error)
 {
-  PpdDriverIntelPstate *pstate = PPD_DRIVER_INTEL_PSTATE (driver);
-
-  if (profile == PPD_PROFILE_UNSET)
-    return TRUE;
-
-  g_return_val_if_fail ((pstate->epp_devices && pstate->epp_devices->len != 0) ||
-                        (pstate->epb_devices && pstate->epb_devices->len != 0) ||
-                        pstate->governor_paths != NULL, FALSE);
-
   if (pstate->governor_paths) {
     const char *governor = ppd_driver_cpu_profile_to_governor (profile);
 
@@ -433,6 +424,32 @@ apply_pref_to_devices (PpdDriver   *driver,
 
     if (!ppd_utils_write_files (pstate->epb_devices, epb_pref, error))
       return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+apply_pref_to_devices (PpdDriver   *driver,
+                       PpdProfile   profile,
+                       GError     **error)
+{
+  PpdDriverIntelPstate *pstate = PPD_DRIVER_INTEL_PSTATE (driver);
+
+  if (profile == PPD_PROFILE_UNSET)
+    return TRUE;
+
+  g_return_val_if_fail ((pstate->epp_devices && pstate->epp_devices->len != 0) ||
+                        (pstate->epb_devices && pstate->epb_devices->len != 0) ||
+                        pstate->governor_paths != NULL, FALSE);
+
+  if (!write_profile (pstate, profile, error)) {
+    /* The daemon keeps reporting the previous profile, so put its settings
+     * back over the ones this attempt already wrote. */
+    if (pstate->activated_profile != PPD_PROFILE_UNSET &&
+        pstate->activated_profile != profile)
+      write_profile (pstate, pstate->activated_profile, NULL);
+    return FALSE;
   }
 
   pstate->activated_profile = profile;

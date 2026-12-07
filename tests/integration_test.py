@@ -1065,6 +1065,45 @@ class Tests(dbusmock.DBusTestCase):
         self.assert_file_eventually_contains(governors[0], "schedutil")
         self.assert_file_eventually_contains(epb, "6")
 
+    def test_intel_pstate_failed_switch_keeps_settings(self):
+        """A profile switch that fails part way leaves the reported profile's settings"""
+
+        governors = self.create_cpufreq_governors("performance schedutil")
+        policy = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/policy0/"
+        )
+        self.write_file_contents(os.path.join(policy, "base_frequency"), "1300000\n")
+        epb_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpu0/power/"
+        )
+        os.makedirs(epb_dir)
+        epb = os.path.join(epb_dir, "energy_perf_bias")
+        self.write_file_contents(epb, "6")
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
+
+        self.start_daemon()
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assert_file_eventually_contains(max_perf_pct, "60")
+
+        # The governor and max_perf_pct are written before energy_perf_bias.
+        self.change_immutable(epb, True)
+        with self.assertRaises(GLib.GError):
+            self.set_dbus_property(
+                "ActiveProfile", GLib.Variant.new_string("performance")
+            )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        for path in governors:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read().strip(), b"schedutil")
+        with open(max_perf_pct, "rb") as f:
+            self.assertEqual(f.read().strip(), b"60")
+
     def test_intel_pstate_passive_with_epb(self):
         """Intel P-State in passive mode (no HWP) with energy_perf_bias"""
 
