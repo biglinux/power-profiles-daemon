@@ -2887,8 +2887,12 @@ class Tests(dbusmock.DBusTestCase):
             os.path.join(acpi_dir, "platform_profile"), "performance\n"
         )
 
-        # Wait for profiles to get reloaded
-        self.assert_eventually(lambda: len(self.get_dbus_property("Profiles")) == 3)
+        # Wait for the driver to take over: the placeholder already offered
+        # three profiles.
+        self.assert_eventually(
+            lambda: self.get_dbus_property("Profiles")[0]["PlatformDriver"]
+            == "platform_profile"
+        )
         profiles = self.get_dbus_property("Profiles")
         self.assertEqual(len(profiles), 3)
         # Was set in platform_profile before we loaded the drivers
