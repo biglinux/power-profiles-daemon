@@ -25,3 +25,6 @@ struct _PpdDriverCpuClass
 {
   PpdDriverClass   parent_class;
 };
+
+GPtrArray *ppd_driver_cpu_find_governors (void);
+const char *ppd_driver_cpu_profile_to_governor (PpdProfile profile);

@@ -9,6 +9,9 @@
 
 #define G_LOG_DOMAIN "CpuDriver"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <upower.h>
 
 #include "ppd-utils.h"
@@ -20,6 +23,8 @@
 #define PSTATE_STATUS_PATH "/sys/devices/system/cpu/intel_pstate/status"
 #define NO_TURBO_PATH "/sys/devices/system/cpu/intel_pstate/no_turbo"
 #define TURBO_PCT_PATH "/sys/devices/system/cpu/intel_pstate/turbo_pct"
+#define MAX_PERF_PCT_PATH "/sys/devices/system/cpu/intel_pstate/max_perf_pct"
+#define HWP_BASE_FREQUENCY_PATH "/sys/devices/system/cpu/cpufreq/policy0/base_frequency"
 
 #define SYSTEMD_DBUS_NAME                       "org.freedesktop.login1"
 #define SYSTEMD_DBUS_PATH                       "/org/freedesktop/login1"
@@ -32,6 +37,8 @@ struct _PpdDriverIntelPstate
   PpdProfile activated_profile;
   GPtrArray *epp_devices; /* Array of paths */
   GPtrArray *epb_devices; /* Array of paths */
+  GPtrArray *governor_paths; /* Array of paths, without EPP only */
+  char *max_perf_path; /* passive mode with HWP only */
   GFileMonitor *no_turbo_mon;
   char *no_turbo_path;
   gboolean on_battery;
@@ -250,6 +257,55 @@ probe_epp (PpdDriverIntelPstate *pstate)
   return PPD_PROBE_RESULT_FAIL;
 }
 
+static gboolean
+pstate_status_exists (void)
+{
+  g_autofree char *pstate_status_path = NULL;
+
+  pstate_status_path = ppd_utils_get_sysfs_path (PSTATE_STATUS_PATH);
+  return g_file_test (pstate_status_path, G_FILE_TEST_EXISTS);
+}
+
+/* In passive mode with HWP (which exposes base_frequency), the power-saver
+ * profile caps the CPU at 60 % of its top frequency, which lowers power in
+ * light loads such as video. Without HWP a cap only slows the CPU down. */
+static char *
+find_passive_hwp_limit (void)
+{
+  g_autofree char *base_frequency_path = NULL;
+  g_autofree char *max_perf_path = NULL;
+  int fd;
+
+  base_frequency_path = ppd_utils_get_sysfs_path (HWP_BASE_FREQUENCY_PATH);
+  max_perf_path = ppd_utils_get_sysfs_path (MAX_PERF_PCT_PATH);
+  if (!g_file_test (base_frequency_path, G_FILE_TEST_EXISTS))
+    return NULL;
+
+  /* A limit that cannot be written would fail every profile change */
+  fd = g_open (max_perf_path, O_WRONLY | O_CLOEXEC);
+  if (fd == -1) {
+    g_debug ("Could not open %s for writing: %s", max_perf_path, g_strerror (errno));
+    return NULL;
+  }
+  g_close (fd, NULL);
+
+  return g_steal_pointer (&max_perf_path);
+}
+
+static const char *
+profile_to_max_perf_pct (PpdProfile profile)
+{
+  switch (profile) {
+  case PPD_PROFILE_POWER_SAVER:
+    return "60";
+  case PPD_PROFILE_BALANCED:
+  case PPD_PROFILE_PERFORMANCE:
+    return "100";
+  }
+
+  g_return_val_if_reached (NULL);
+}
+
 static PpdProbeResult
 ppd_driver_intel_pstate_probe (PpdDriver  *driver)
 {
@@ -260,7 +316,19 @@ ppd_driver_intel_pstate_probe (PpdDriver  *driver)
 
   epp_ret = probe_epp (pstate);
   epb_ret = probe_epb (pstate);
-  ret = (epp_ret == PPD_PROBE_RESULT_SUCCESS) ? epp_ret : epb_ret;
+  /* Without the energy performance preference (passive mode, or
+   * acpi-cpufreq with EPB), a cpufreq governor picks the frequency, and the
+   * profile selects it; active mode offers no schedutil to select. Other
+   * systems are left to the generic cpufreq driver. */
+  if (epp_ret != PPD_PROBE_RESULT_SUCCESS &&
+      (epb_ret == PPD_PROBE_RESULT_SUCCESS || pstate_status_exists ()))
+    pstate->governor_paths = ppd_driver_cpu_find_governors ();
+  if (pstate->governor_paths)
+    pstate->max_perf_path = find_passive_hwp_limit ();
+  if (epp_ret == PPD_PROBE_RESULT_SUCCESS ||
+      epb_ret == PPD_PROBE_RESULT_SUCCESS ||
+      pstate->governor_paths)
+    ret = PPD_PROBE_RESULT_SUCCESS;
 
   if (ret != PPD_PROBE_RESULT_SUCCESS)
     goto out;
@@ -284,7 +352,11 @@ out:
     g_debug ("\tEnergy Performance Preference: %s",
              epp_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
     g_debug ("\tEnergy Performance Bias: %s",
-             epp_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
+             epb_ret == PPD_PROBE_RESULT_SUCCESS ? "yes" : "no");
+    g_debug ("\tScaling governors: %s",
+             pstate->governor_paths ? "yes" : "no");
+    g_debug ("\tPower saver frequency cap: %s",
+             pstate->max_perf_path ? "yes" : "no");
     g_debug ("\tHas Turbo: %s", has_turbo ? "yes" : "no");
   }
   return ret;
@@ -325,19 +397,20 @@ profile_to_epb_pref (PpdProfile profile, gboolean battery)
 }
 
 static gboolean
-apply_pref_to_devices (PpdDriver   *driver,
-                       PpdProfile   profile,
-                       GError     **error)
+write_profile (PpdDriverIntelPstate  *pstate,
+               PpdProfile             profile,
+               GError               **error)
 {
-  PpdDriverIntelPstate *pstate = PPD_DRIVER_INTEL_PSTATE (driver);
+  if (pstate->governor_paths) {
+    const char *governor = ppd_driver_cpu_profile_to_governor (profile);
 
-  if (profile == PPD_PROFILE_UNSET)
-    return TRUE;
+    if (!ppd_utils_write_files (pstate->governor_paths, governor, error))
+      return FALSE;
+  }
 
-  g_return_val_if_fail (pstate->epp_devices != NULL ||
-                        pstate->epb_devices != NULL, FALSE);
-  g_return_val_if_fail ((pstate->epp_devices && pstate->epp_devices->len != 0) ||
-                        (pstate->epb_devices && pstate->epb_devices->len != 0), FALSE);
+  if (pstate->max_perf_path &&
+      !ppd_utils_write (pstate->max_perf_path, profile_to_max_perf_pct (profile), error))
+    return FALSE;
 
   if (pstate->epp_devices) {
     const char *epp_pref = profile_to_epp_pref (profile, pstate->on_battery);
@@ -351,6 +424,32 @@ apply_pref_to_devices (PpdDriver   *driver,
 
     if (!ppd_utils_write_files (pstate->epb_devices, epb_pref, error))
       return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+apply_pref_to_devices (PpdDriver   *driver,
+                       PpdProfile   profile,
+                       GError     **error)
+{
+  PpdDriverIntelPstate *pstate = PPD_DRIVER_INTEL_PSTATE (driver);
+
+  if (profile == PPD_PROFILE_UNSET)
+    return TRUE;
+
+  g_return_val_if_fail ((pstate->epp_devices && pstate->epp_devices->len != 0) ||
+                        (pstate->epb_devices && pstate->epb_devices->len != 0) ||
+                        pstate->governor_paths != NULL, FALSE);
+
+  if (!write_profile (pstate, profile, error)) {
+    /* The daemon keeps reporting the previous profile, so put its settings
+     * back over the ones this attempt already wrote. */
+    if (pstate->activated_profile != PPD_PROFILE_UNSET &&
+        pstate->activated_profile != profile)
+      write_profile (pstate, pstate->activated_profile, NULL);
+    return FALSE;
   }
 
   pstate->activated_profile = profile;
@@ -400,6 +499,8 @@ ppd_driver_intel_pstate_finalize (GObject *object)
 
   g_clear_pointer (&driver->epp_devices, g_ptr_array_unref);
   g_clear_pointer (&driver->epb_devices, g_ptr_array_unref);
+  g_clear_pointer (&driver->governor_paths, g_ptr_array_unref);
+  g_clear_pointer (&driver->max_perf_path, g_free);
   g_clear_pointer (&driver->no_turbo_path, g_free);
   g_clear_object (&driver->no_turbo_mon);
   G_OBJECT_CLASS (ppd_driver_intel_pstate_parent_class)->finalize (object);

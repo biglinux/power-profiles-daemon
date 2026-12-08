@@ -579,35 +579,38 @@ class Tests(dbusmock.DBusTestCase):
         self.stop_daemon()
 
     def test_no_performance_driver(self):
-        """no performance driver"""
+        """The placeholder alone offers all three profiles"""
 
         self.start_daemon()
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
         self.assertEqual(self.get_dbus_property("PerformanceDegraded"), "")
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
-        self.assertEqual(profiles[1]["Driver"], "placeholder")
-        self.assertEqual(profiles[1]["PlatformDriver"], "placeholder")
-        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
-        self.assertEqual(profiles[1]["Profile"], "balanced")
-        self.assertEqual(profiles[0]["Profile"], "power-saver")
+        self.assertEqual(
+            [profile["Profile"] for profile in profiles],
+            ["power-saver", "balanced", "performance"],
+        )
+        for profile in profiles:
+            self.assertEqual(profile["Driver"], "placeholder")
+            self.assertEqual(profile["PlatformDriver"], "placeholder")
+            self.assertNotIn("CpuDriver", profile)
 
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
 
-        with self.assertRaises(gi.repository.GLib.GError):
-            self.set_dbus_property(
-                "ActiveProfile", GLib.Variant.new_string("performance")
-            )
-        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
 
-        with self.assertRaises(gi.repository.GLib.GError):
-            cookie = self.call_dbus_method(
-                "HoldProfile",
-                GLib.Variant("(sss)", ("performance", "testReason", "testApplication")),
-            )
-            assert cookie
+        cookie = self.call_dbus_method(
+            "HoldProfile",
+            GLib.Variant("(sss)", ("performance", "testReason", "testApplication")),
+        )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+        self.call_dbus_method("ReleaseProfile", GLib.Variant("(u)", cookie))
+        self.assert_eventually(
+            lambda: self.get_dbus_property("ActiveProfile") == "power-saver"
+        )
 
         self.stop_daemon()
 
@@ -965,7 +968,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["Driver"], "placeholder")
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
@@ -979,6 +982,127 @@ class Tests(dbusmock.DBusTestCase):
 
         energy_prefs = os.path.join(dir1, "energy_performance_preference")
         self.assert_file_eventually_contains(energy_prefs, "performance\n")
+
+    def test_intel_pstate_passive_governors(self):
+        """Intel P-State in passive mode switches the governor per profile"""
+
+        governors = self.create_cpufreq_governors(
+            "performance schedutil", "performance schedutil"
+        )
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "no_turbo"), "0\n")
+        self.write_file_contents(os.path.join(pstate_dir, "turbo_pct"), "1\n")
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["CpuDriver"], "intel_pstate")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        for path in governors:
+            self.assert_file_eventually_contains(path, "performance")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        for path in governors:
+            self.assert_file_eventually_contains(path, "schedutil")
+        # without HWP the frequency is not capped
+        with open(max_perf_pct, "rb") as f:
+            self.assertEqual(f.read(), b"100\n")
+
+    def test_intel_pstate_passive_hwp_saver_cap(self):
+        """Intel P-State in passive mode with HWP caps the power-saver profile"""
+
+        self.create_cpufreq_governors("performance schedutil")
+        policy = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/policy0/"
+        )
+        self.write_file_contents(os.path.join(policy, "base_frequency"), "1300000\n")
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
+
+        self.start_daemon()
+
+        expected = {"power-saver": "60", "balanced": "100", "performance": "100"}
+        for profile, limit in expected.items():
+            self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
+            self.assertEqual(self.get_dbus_property("ActiveProfile"), profile)
+            self.assert_file_eventually_contains(max_perf_pct, limit)
+
+    def test_intel_epb_with_acpi_cpufreq(self):
+        """Intel with acpi-cpufreq and EPB switches the governor and EPB"""
+
+        governors = self.create_cpufreq_governors("performance schedutil")
+        epb_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpu0/power/"
+        )
+        os.makedirs(epb_dir)
+        epb = os.path.join(epb_dir, "energy_perf_bias")
+        self.write_file_contents(epb, "6")
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[2]["CpuDriver"], "intel_pstate")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assert_file_eventually_contains(governors[0], "performance")
+        self.assert_file_eventually_contains(epb, "0")
+
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+        self.assert_file_eventually_contains(governors[0], "schedutil")
+        self.assert_file_eventually_contains(epb, "6")
+
+    def test_intel_pstate_failed_switch_keeps_settings(self):
+        """A profile switch that fails part way leaves the reported profile's settings"""
+
+        governors = self.create_cpufreq_governors("performance schedutil")
+        policy = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/policy0/"
+        )
+        self.write_file_contents(os.path.join(policy, "base_frequency"), "1300000\n")
+        epb_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpu0/power/"
+        )
+        os.makedirs(epb_dir)
+        epb = os.path.join(epb_dir, "energy_perf_bias")
+        self.write_file_contents(epb, "6")
+        pstate_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/intel_pstate"
+        )
+        os.makedirs(pstate_dir)
+        self.write_file_contents(os.path.join(pstate_dir, "status"), "passive\n")
+        max_perf_pct = os.path.join(pstate_dir, "max_perf_pct")
+        self.write_file_contents(max_perf_pct, "100\n")
+
+        self.start_daemon()
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.assert_file_eventually_contains(max_perf_pct, "60")
+
+        # The governor and max_perf_pct are written before energy_perf_bias.
+        self.change_immutable(epb, True)
+        with self.assertRaises(GLib.GError):
+            self.set_dbus_property(
+                "ActiveProfile", GLib.Variant.new_string("performance")
+            )
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        for path in governors:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read().strip(), b"schedutil")
+        with open(max_perf_pct, "rb") as f:
+            self.assertEqual(f.read().strip(), b"60")
 
     def test_intel_pstate_passive_with_epb(self):
         """Intel P-State in passive mode (no HWP) with energy_perf_bias"""
@@ -1138,7 +1262,7 @@ class Tests(dbusmock.DBusTestCase):
         )
         # Verify that only placeholder is loaded
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
 
     def test_settings_action_blocklist(self):
@@ -1465,7 +1589,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon(["--block-driver", "amd_pstate"])
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
 
     # pylint: disable=too-many-statements
@@ -1865,6 +1989,23 @@ class Tests(dbusmock.DBusTestCase):
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
         self.assert_file_eventually_contains(boost, "0")
 
+    def create_cpufreq_governors(self, *available_governors):
+        """One policy per entry, offering those governors and running schedutil"""
+        cpufreq_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
+        )
+        governors = []
+        for index, available in enumerate(available_governors):
+            policy = os.path.join(cpufreq_dir, f"policy{index}")
+            os.makedirs(policy, exist_ok=True)
+            self.write_file_contents(
+                os.path.join(policy, "scaling_available_governors"), available + "\n"
+            )
+            governor = os.path.join(policy, "scaling_governor")
+            self.write_file_contents(governor, "schedutil\n")
+            governors.append(governor)
+        return governors
+
     def create_cpufreq_boost(self, *scaling_drivers):
         cpufreq_dir = os.path.join(
             self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
@@ -1900,7 +2041,8 @@ class Tests(dbusmock.DBusTestCase):
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
         self.assertEqual(profiles[0]["Driver"], "multiple")
         self.assertEqual(profiles[2]["Profile"], "performance")
-        self.assertEqual(profiles[2]["Driver"], "cpufreq")
+        self.assertEqual(profiles[2]["CpuDriver"], "cpufreq")
+        self.assertEqual(profiles[2]["Driver"], "multiple")
 
         self.assert_file_eventually_contains(boost, "1")
 
@@ -1917,6 +2059,60 @@ class Tests(dbusmock.DBusTestCase):
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
         self.assert_file_eventually_contains(boost, "1")
+
+    def test_cpufreq_governors(self):
+        """Generic cpufreq driver switches the governor where boost is not used"""
+
+        governors = self.create_cpufreq_governors(
+            "conservative ondemand userspace powersave performance schedutil",
+            "performance schedutil",
+        )
+
+        self.start_daemon()
+
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["CpuDriver"], "cpufreq")
+
+        expected = {
+            "performance": "performance",
+            "power-saver": "schedutil",
+            "balanced": "schedutil",
+        }
+        for profile, governor in expected.items():
+            self.set_dbus_property("ActiveProfile", GLib.Variant.new_string(profile))
+            self.assertEqual(self.get_dbus_property("ActiveProfile"), profile)
+            for path in governors:
+                self.assert_file_eventually_contains(path, governor)
+
+    def test_cpufreq_governors_need_every_policy(self):
+        """A policy without both governors leaves the system to the placeholder"""
+
+        cases = {
+            "no schedutil": ("performance schedutil", "performance powersave"),
+            "no performance": ("schedutil",),
+        }
+        cpufreq_dir = os.path.join(
+            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
+        )
+        for case, available_governors in cases.items():
+            with self.subTest(case=case):
+                shutil.rmtree(cpufreq_dir, ignore_errors=True)
+                governors = self.create_cpufreq_governors(*available_governors)
+
+                self.start_daemon()
+
+                profiles = self.get_dbus_property("Profiles")
+                self.assertEqual(profiles[2]["Driver"], "placeholder")
+                self.set_dbus_property(
+                    "ActiveProfile", GLib.Variant.new_string("performance")
+                )
+                for path in governors:
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), b"schedutil\n")
+
+                self.stop_daemon(delete_profile=True)
 
     def test_cpufreq_ignores_other_scaling_drivers(self):
         """Generic cpufreq driver leaves other scaling drivers to the placeholder"""
@@ -1941,7 +2137,7 @@ class Tests(dbusmock.DBusTestCase):
                 self.start_daemon()
 
                 profiles = self.get_dbus_property("Profiles")
-                self.assertEqual(len(profiles), 2)
+                self.assertEqual(len(profiles), 3)
                 self.assertEqual(profiles[0]["Driver"], "placeholder")
 
                 self.set_dbus_property(
@@ -1976,7 +2172,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
         self.assertEqual(profiles[0]["Driver"], "placeholder")
         with open(boost, "rb") as f:
             self.assertEqual(f.read(), b"1\n")
@@ -2077,13 +2273,12 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+        profiles = self.get_dbus_property("Profiles")
+        self.assertEqual(profiles[2]["Driver"], "placeholder")
 
-        # Error when setting performance mode
-        with self.assertRaises(gi.repository.GLib.GError):
-            self.set_dbus_property(
-                "ActiveProfile", GLib.Variant.new_string("performance")
-            )
-        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+        # The placeholder takes the profile; the read-only preference is untouched
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
 
         energy_prefs = os.path.join(dir1, "energy_performance_preference")
         self.assert_file_eventually_contains(energy_prefs, "balance_performance\n")
@@ -2183,7 +2378,7 @@ class Tests(dbusmock.DBusTestCase):
         del os.environ["POWER_PROFILE_DAEMON_FAKE_DRIVER"]
         self.start_daemon()
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
 
     def test_amd_pstate_upower(self):
         """Switching between balance_power and balance_performance based on battery"""
@@ -2681,7 +2876,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 2)
+        self.assertEqual(len(profiles), 3)
 
         acpi_dir = os.path.join(self.testbed.get_root_dir(), "sys/firmware/acpi/")
         self.write_file_contents(
@@ -2692,8 +2887,12 @@ class Tests(dbusmock.DBusTestCase):
             os.path.join(acpi_dir, "platform_profile"), "performance\n"
         )
 
-        # Wait for profiles to get reloaded
-        self.assert_eventually(lambda: len(self.get_dbus_property("Profiles")) == 3)
+        # Wait for the driver to take over: the placeholder already offered
+        # three profiles.
+        self.assert_eventually(
+            lambda: self.get_dbus_property("Profiles")[0]["PlatformDriver"]
+            == "platform_profile"
+        )
         profiles = self.get_dbus_property("Profiles")
         self.assertEqual(len(profiles), 3)
         # Was set in platform_profile before we loaded the drivers
@@ -3660,6 +3859,52 @@ class Tests(dbusmock.DBusTestCase):
             "Dynamic changes from charger and battery events: False",
             cmd.stdout.decode("utf-8"),
         )
+
+    def test_settings_battery_aware_default(self):
+        """BatteryAware in the settings file sets the default, a saved choice wins"""
+
+        def battery_aware():
+            cmd = subprocess.run(
+                self.powerprofilesctl_command() + ["query-battery-aware"],
+                capture_output=True,
+                check=True,
+            )
+            out = cmd.stdout.decode("utf-8")
+            self.assertRegex(
+                out, r"Dynamic changes from charger and battery events: (True|False)"
+            )
+            return "events: True" in out
+
+        self.write_settings("[Daemon]\nBatteryAware=false\n")
+        self.start_daemon()
+        self.assertFalse(battery_aware())
+        # saving the profile does not turn the default into a choice
+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+        self.stop_daemon()
+
+        self.write_settings("[Daemon]\nBatteryAware=true\n")
+        self.start_daemon()
+        self.assertTrue(battery_aware())
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+        self.stop_daemon(delete_profile=True)
+
+        self.write_settings("[Daemon]\nBatteryAware=maybe\n")
+        self.start_daemon()
+        self.assertTrue(battery_aware())
+        self.stop_daemon(delete_profile=True)
+
+        self.write_settings("[Daemon]\n")
+        self.start_daemon()
+        subprocess.run(
+            self.powerprofilesctl_command() + ["configure-battery-aware", "--disable"],
+            capture_output=True,
+            check=True,
+        )
+        self.stop_daemon()
+
+        self.write_settings("[Daemon]\nBatteryAware=true\n")
+        self.start_daemon()
+        self.assertFalse(battery_aware())
 
     def test_action_choice_saved_at_once(self):
         """Check that configure-action survives a restart"""

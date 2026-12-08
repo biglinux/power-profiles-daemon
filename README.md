@@ -89,6 +89,17 @@ If disabled, it can be re-renabled using:
   powerprofilesctl configure-battery-aware --enable
   ```
 
+A system that has never saved this choice starts with it enabled. A
+distribution or administrator can change that default with `BatteryAware` in
+the settings file (see [Multiple driver and multiple action
+operations](#multiple-driver-and-multiple-action-operations)); a choice saved
+with `configure-battery-aware` always wins over it:
+
+```ini
+[Daemon]
+BatteryAware=false
+```
+
 ## Conflicts
 
 If `power-profiles-daemon` refuses to start, it's likely that you have [a conflicting
@@ -163,8 +174,14 @@ $ cat /sys/devices/system/cpu/cpu0/power/energy_perf_bias
 ```
 
 If the Intel P-State scaling driver is in `passive` mode, either because the system doesn't
-support HWP, or the administrator has disabled it, and `EPB` isn't available, then the
-placeholder driver will be used, and there won't be a performance mode.
+support HWP, or the administrator has disabled it, or is not used at all (`acpi-cpufreq`),
+a cpufreq governor picks the frequency.
+Where every CPU frequency policy offers the `schedutil` and `performance` governors, the
+"performance" profile selects `performance` and the other profiles select `schedutil`,
+along with `EPB` where it is available. In passive mode with HWP, the "power-saver"
+profile also caps the CPU at 60 % of its top frequency through
+`/sys/devices/system/cpu/intel_pstate/max_perf_pct`, and the other profiles lift the
+cap. Without either, the placeholder driver is used.
 
 Finally, if the Intel P-State scaling driver is used in `active` mode, the P-State
 scaling governor will be changed to `powersave` as it is the only P-State scaling
@@ -196,8 +213,10 @@ $ cat /sys/devices/system/cpu/amd_pstate/status
 active
 ```
 
-If the AMD P-State scaling driver is not loaded or is not in `active` mode, then
-the placeholder driver will be used, and there won't be a performance mode.
+If the AMD P-State scaling driver is not loaded or is not in `active` mode, the
+generic cpufreq driver switches governors instead where it can (see [Operations on
+other machines](#operations-on-other-machines)), otherwise the placeholder driver
+is used.
 
 Finally, if the AMD P-State scaling driver is used in `active` mode, the P-State
 scaling governor will be changed to `powersave` as it is the only P-State scaling
@@ -269,14 +288,22 @@ $ cat /sys/devices/system/cpu/cpufreq/boost
 1
 ```
 
-Any other machine, including every x86 machine, keeps the driver it uses
-today.
-
 The "power-saver" profile turns boost off, which keeps the CPU at or below its
 highest sustainable frequency. The "balanced" and "performance" profiles turn
-it on. The scaling governor is not changed. The boost switch has no setting
-that depends on the power source, so it follows the selected profile on
-battery and on AC alike.
+it on. The scaling governor is not changed.
+
+On other machines without a hardware-specific CPU driver, such as those using
+`acpi-cpufreq`, or `amd-pstate` in `passive` or `guided` mode, the same driver
+switches the scaling governor when every CPU frequency policy offers both
+`schedutil` and `performance` and its governor can be written: the
+"performance" profile selects `performance`, the other profiles `schedutil`.
+
+Neither the boost switch nor the governor depends on the power source, so they
+follow the selected profile on battery and on AC alike.
+
+Where no CPU or platform driver applies, as in most virtual machines, the
+placeholder driver offers all three profiles without changing any setting, so
+the same profiles are always available.
 
 ## Multiple driver and multiple action operations
 
